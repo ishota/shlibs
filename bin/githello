@@ -1,0 +1,21 @@
+#!/bin/sh
+# =============================================================================
+# hello
+# -----------------------------------------------------------------------------
+# Example script that loads the Git utilities module and prints a greeting.
+# =============================================================================
+
+# Determine the absolute path to the lib/ directory
+LIB_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../lib" 2>/dev/null && pwd -P) || LIB_DIR=./lib
+
+# Load the core library
+. "$LIB_DIR/core.sh"
+
+# Load the Git utilities
+lib_use git
+
+# Log the current Git branch name
+info "branch: $(git_current_branch 2>/dev/null || printf 'N/A')"
+
+# Print greeting with all passed arguments
+printf 'hello %s\n' "$*"
