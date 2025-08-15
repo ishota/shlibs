@@ -1,78 +1,121 @@
 #!/bin/sh
 # =============================================================================
-# init.sh
-# -----------------------------------------------------------------------------
-# Add or remove this repository's bin/ directory to/from PATH.
-# - Default (session): affect only current shell session (if sourced) or child.
-# - persist: write/remove a managed block in your profile and (if sourced) apply now.
-# - status : show current and persistent states.
-# POSIX sh compatible.
+# shlibs init (POSIX compliant)
+# - Adds shlibs/bin to PATH for the current session or persistently via shell rc
+# - Safe for macOS (Homebrew bash) and generic POSIX /bin/sh
 # =============================================================================
-
 set -eu
 
-# Resolve repo and bin path
-REPO_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P) || REPO_DIR=.
+# Repository / bin path detection (POSIX; no GNU-specific options)
+if [ -n "${SHLIBS_REPO-}" ] && [ -d "$SHLIBS_REPO/bin" ]; then
+  REPO_DIR=$SHLIBS_REPO
+elif [ -d "$PWD/bin" ]; then
+  # Sourced from repo root: prefer current directory
+  REPO_DIR=$PWD
+else
+  _self=$0
+  # If sourced, $0 may be the shell name (bash/zsh). Try resolving an actual path.
+  _resolved=$(command -v -- "$_self" 2>/dev/null || true)
+  if [ -n "$_resolved" ] && [ -f "$_resolved" ]; then
+    REPO_DIR=$(CDPATH= cd "$(dirname "$_resolved")/.." 2>/dev/null && pwd -P) || REPO_DIR=.
+  else
+    # Fallback to dirname $0; if that still points to the shell, we’ll just use "."
+    REPO_DIR=$(CDPATH= cd "$(dirname "$_self")" 2>/dev/null && pwd -P) || REPO_DIR=.
+  fi
+fi
 BIN_DIR="$REPO_DIR/bin"
 
 START_MARK="# >>> shlibs (init.sh) >>>"
 END_MARK="# <<< shlibs (init.sh) <<<"
 
-# Detect if this script is being sourced (so we can modify current shell env)
+# -----------------------------------------------------------------------------
+# Helpers
+# -----------------------------------------------------------------------------
+
 is_sourced() {
-  # If we're in a subshell, `return` is allowed; use a test in a subshell to avoid set -e side effects
+  # Returns 0 if the script is being sourced (return is valid); 1 otherwise.
   ( return 0 ) 2>/dev/null
 }
 
-# Pick a profile file per shell (fallback to ~/.profile)
 detect_profile() {
-  shell_name=$(basename "${SHELL:-sh}")
-  case "$shell_name" in
-    zsh)  printf '%s\n' "${ZDOTDIR:-$HOME}/.zshrc" ;;
-    bash) printf '%s\n' "$HOME/.bashrc" ;;
-    *)    printf '%s\n' "$HOME/.profile" ;;
-  esac
-}
+  # 0) explicit override
+  if [ "${SHLIBS_TARGET_SHELL-}" = "bash" ]; then
+    if ( command -v shopt >/dev/null 2>&1 && shopt -q login_shell ) 2>/dev/null; then
+      printf '%s\n' "$HOME/.bash_profile"; return 0
+    fi
+    printf '%s\n' "$HOME/.bashrc"; return 0
+  elif [ "${SHLIBS_TARGET_SHELL-}" = "zsh" ]; then
+    if [ -n "${ZDOTDIR-}" ]; then printf '%s\n' "$ZDOTDIR/.zshrc"; else printf '%s\n' "$HOME/.zshrc"; fi
+    return 0
+  fi
 
-# Check PATH contains BIN_DIR (exact path match)
-path_contains_bin() {
-  case ":$PATH:" in
-    *":$BIN_DIR:"*) return 0 ;;
-    *)              return 1 ;;
+  # 1) process name (most reliable across mixed environments)
+  prof_name=
+  comm=$(ps -p $$ -o comm= 2>/dev/null | sed 's@.*/@@')
+  case "$comm" in
+    bash* )
+      if ( command -v shopt >/dev/null 2>&1 && shopt -q login_shell ) 2>/dev/null; then
+        prof_name="$HOME/.bash_profile"
+      else
+        prof_name="$HOME/.bashrc"
+      fi ;;
+    zsh* )
+      if [ -n "${ZDOTDIR-}" ]; then prof_name="$ZDOTDIR/.zshrc"; else prof_name="$HOME/.zshrc"; fi ;;
   esac
-}
+  if [ -n "$prof_name" ]; then printf '%s\n' "$prof_name"; return 0; fi
 
-# Prepend BIN_DIR to PATH for the current shell session (idempotent)
-export_for_session() {
-  if path_contains_bin; then
-    printf 'INFO: bin already in PATH for this session: %s\n' "$BIN_DIR" >&2
+  # 2) fall back to version vars
+  if [ -n "${BASH_VERSION-}" ]; then
+    if ( command -v shopt >/dev/null 2>&1 && shopt -q login_shell ) 2>/dev/null; then
+      printf '%s\n' "$HOME/.bash_profile"
+    else
+      printf '%s\n' "$HOME/.bashrc"
+    fi
+  elif [ -n "${ZSH_VERSION-}" ]; then
+    if [ -n "${ZDOTDIR-}" ]; then printf '%s\n' "$ZDOTDIR/.zshrc"; else printf '%s\n' "$HOME/.zshrc"; fi
   else
-    export PATH="$BIN_DIR:$PATH"
-    printf 'INFO: prepended to PATH for this session: %s\n' "$BIN_DIR" >&2
+    printf '%s\n' "$HOME/.profile"
   fi
 }
 
-# Remove BIN_DIR from PATH for the current shell session (all occurrences)
-strip_from_session() {
-  newp=":$PATH:"
-  # Remove middle
-  newp=${newp%} ; newp=$(printf '%s' "$newp" | sed "s#:$(printf '%s' "$BIN_DIR" | sed 's/[^^]/[&]/g; s/\^/\\^/g'):#:#g")
-  # Remove leading
-  case "$newp" in
-    ":$BIN_DIR:"*) newp=${newp#":$BIN_DIR:"} ;;
-  esac
-  # Remove trailing
-  case "$newp" in
-    *":$BIN_DIR:") newp=${newp%":$BIN_DIR:"} ;;
-  esac
-  # Trim the sentinel colons
-  newp=${newp#:}
-  newp=${newp%:}
-  export PATH="$newp"
-  printf 'INFO: removed from PATH for this session: %s\n' "$BIN_DIR" >&2
+path_has_bin() {
+  # Return 0 if BIN_DIR is already in PATH, else 1
+  oldifs=$IFS; IFS=:
+  for p in $PATH; do
+    if [ "$p" = "$BIN_DIR" ]; then
+      IFS=$oldifs
+      return 0
+    fi
+  done
+  IFS=$oldifs
+  return 1
 }
 
-# Remove our managed block from profile (idempotent)
+prepend_to_session() {
+  if path_has_bin; then
+    printf 'Session : PATH already contains %s\n' "$BIN_DIR" >&2
+  else
+    PATH=$BIN_DIR:$PATH
+    export PATH
+    printf 'Session : added to PATH for this session: %s\n' "$BIN_DIR" >&2
+  fi
+}
+
+strip_from_session() {
+  # Rebuild PATH without BIN_DIR (POSIX-safe : splitting by IFS)
+  oldifs=$IFS; IFS=:
+  newp=
+  for p in $PATH; do
+    if [ -n "$p" ] && [ "$p" != "$BIN_DIR" ]; then
+      if [ -z "${newp-}" ]; then newp=$p; else newp=$newp:$p; fi
+    fi
+  done
+  IFS=$oldifs
+  PATH=$newp
+  export PATH
+  printf 'Session : removed from PATH for this session: %s\n' "$BIN_DIR" >&2
+}
+
 strip_block() {
   file=$1
   [ -f "$file" ] || return 0
@@ -85,11 +128,14 @@ strip_block() {
   ' "$file" > "$tmp" && mv "$tmp" "$file"
 }
 
-# Append our managed block to profile
 append_block() {
   file=$1
-  mkdir -p -- "$(dirname -- "$file")"
+  # Ensure parent directory and file exist (POSIX; no -- separators)
+  dir=$(dirname "$file")
+  [ -d "$dir" ] || mkdir -p "$dir"
   [ -f "$file" ] || : > "$file"
+
+  # Remove previous block if present, then append a fresh one
   strip_block "$file"
   {
     printf '\n%s\n' "$START_MARK"
@@ -100,101 +146,66 @@ append_block() {
 }
 
 show_status() {
+  printf 'Repo    : %s\n' "$REPO_DIR"
+  printf 'Bin     : %s\n' "$BIN_DIR"
+  if path_has_bin; then
+    printf 'Session : PATH has BIN_DIR (OK)\n'
+  else
+    printf 'Session : PATH missing BIN_DIR\n'
+  fi
   prof=$(detect_profile)
-  printf 'Repo dir : %s\n' "$REPO_DIR"
-  printf 'Bin dir  : %s\n' "$BIN_DIR"
-  printf 'Profile  : %s\n' "$prof"
-  if path_contains_bin; then
-    printf 'Session  : PATH includes bin (OK)\n'
+  if [ -f "$prof" ] && grep -F "$START_MARK" "$prof" >/dev/null 2>&1; then
+    printf 'Persist : Block present in %s (OK)\n' "$prof"
   else
-    printf 'Session  : PATH does NOT include bin\n'
-  fi
-  if [ -f "$prof" ] && grep -qF "$START_MARK" "$prof"; then
-    printf 'Persist  : Block present in profile (OK)\n'
-  else
-    printf 'Persist  : No block in profile\n'
+    printf 'Persist : No block in %s\n' "$prof"
   fi
 }
 
-apply_now_note() {
-  if is_sourced; then
-    printf 'NOTE: Changes applied to this shell.\n'
-  else
-    printf 'NOTE: To apply in the current shell, run as: . ./init.sh <command>\n'
-  fi
-}
+# -----------------------------------------------------------------------------
+# Main
+# -----------------------------------------------------------------------------
+cmd="${1-}"
 
-CMD=${1:-session}
-
-case "$CMD" in
+case "${cmd:-session}" in
+  session|--session)
+    prepend_to_session
+    ;;
   persist|--persist)
-    [ -d "$BIN_DIR" ] || { printf 'ERROR: bin/ not found at %s\n' "$BIN_DIR" >&2; exit 1; }
     prof=$(detect_profile)
     append_block "$prof"
-    printf 'DONE: Wrote PATH block to %s\n' "$prof"
+    printf 'Persist : Appended block to %s\n' "$prof"
+    # Refresh current shell if we are sourced and the profile matches the shell
     if is_sourced; then
-      # Apply immediately to current shell
-      export_for_session
-      # Re-source profile to respect user’s other settings/order
-      # (if the user profile adds PATH in other ways, this keeps coherence)
-      # shellcheck disable=SC1090
-      . "$prof" 2>/dev/null || true
+      if [ -n "${BASH_VERSION-}" ] && printf '%s' "$prof" | grep -F '/.bash' >/dev/null 2>&1; then
+        . "$prof" 2>/dev/null || true
+      elif [ -n "${ZSH_VERSION-}" ] && printf '%s' "$prof" | grep -F '/.zsh' >/dev/null 2>&1; then
+        . "$prof" 2>/dev/null || true
+      fi
     fi
-    apply_now_note
     ;;
-
   remove|--remove)
+    strip_from_session || true
     prof=$(detect_profile)
-    strip_block "$prof"
-    printf 'DONE: Removed PATH block from %s (if it existed)\n' "$prof"
-    if is_sourced; then
-      # Remove from the current shell PATH too
-      if path_contains_bin; then strip_from_session; fi
-      # Re-source profile in case it reconstructs PATH
-      # shellcheck disable=SC1090
-      . "$prof" 2>/dev/null || true
-    fi
-    apply_now_note
-    ;;
-
-  session|"" )
-    [ -d "$BIN_DIR" ] || { printf 'ERROR: bin/ not found at %s\n' "$BIN_DIR" >&2; exit 1; }
-    if is_sourced; then
-      export_for_session
-      printf 'DONE: PATH updated for this shell session.\n'
+    if [ -f "$prof" ]; then
+      strip_block "$prof"
+      printf 'Persist : Removed block from %s\n' "$prof"
     else
-      export_for_session
-      printf 'NOTE: This change only affects the child shell running this script.\n'
-      printf '      To affect your current shell, run: . ./init.sh\n'
+      printf 'Persist : Profile not found: %s\n' "$prof"
     fi
     ;;
-
   status|--status)
     show_status
     ;;
-
   help|-h|--help)
-    cat <<EOF
-Usage: ./init.sh [command]
-
-Commands:
-  (none) | session     Prepend bin/ to PATH for this shell session
-  persist | --persist  Persistently add bin/ to PATH in your profile (and apply now if sourced)
-  remove  | --remove   Remove the persistent PATH block (and remove from current PATH if sourced)
-  status  | --status   Show current and persistent PATH status
-  help    | --help     Show this help
-
-Tips:
-- Run with "dot" to apply to the *current* shell immediately:
-    . ./init.sh persist
-    . ./init.sh remove
-    . ./init.sh session
-EOF
+    printf '%s\n' "Usage: . ./init.sh [session|persist|remove|status]"
+    printf '%s\n' "  session : Add shlibs/bin to PATH for current shell only"
+    printf '%s\n' "  persist : Append PATH block to your shell profile (bash/zsh/profile)"
+    printf '%s\n' "  remove  : Remove from current PATH and strip block from profile"
+    printf '%s\n' "  status  : Show current status and target profile"
     ;;
-
   *)
-    printf 'ERROR: unknown command: %s\n' "$CMD" >&2
-    printf 'Try: ./init.sh --help\n' >&2
+    printf 'Unknown command: %s\n' "$cmd" >&2
+    printf 'Try: . ./init.sh --help\n' >&2
     exit 2
     ;;
 esac
